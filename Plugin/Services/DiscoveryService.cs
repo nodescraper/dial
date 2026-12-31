@@ -90,12 +90,12 @@ public class DiscoveryService
                     // Not out yet, but with an exact date: the calendar and "coming soon".
                     if (age is < 0 and >= -200 && release.Date is { Length: >= 10 } && release.Kind is "album" or "ep" or "single")
                         upcoming.Add(new Pick { Kind = "album", Mbid = release.Id, Title = release.Title, Artist = artist.Name,
-                                                ArtistMbid = artist.Mbid, Year = release.Year, ReleaseDate = release.Date });
+                                                ArtistMbid = artist.Mbid, Year = release.Year, ReleaseDate = release.Date, ReleaseKind = release.Kind });
                     if (age is null or < 0) continue;
                     var fresh = release.Kind switch { "album" or "ep" => age <= 150, "single" => age <= 60, _ => false };
                     if (!fresh) continue;
                     all.Add(new Pick { Kind = "album", Mbid = release.Id, Title = release.Title, Artist = artist.Name,
-                                       ArtistMbid = artist.Mbid, Year = release.Year, ReleaseDate = release.Date });
+                                       ArtistMbid = artist.Mbid, Year = release.Year, ReleaseDate = release.Date, ReleaseKind = release.Kind });
                 }
             }
             feed.Fresh = all.OrderByDescending(p => p.ReleaseDate ?? p.Year?.ToString() ?? "").ToList();

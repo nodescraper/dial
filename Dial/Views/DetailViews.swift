@@ -582,9 +582,11 @@ struct DiscographySection: View {
     let releases: [PublicMusic.Release]
     var artistName: String = ""
     var artistId: String? = nil
-    /// The All / In Library switch (not for an artist you have nothing of).
+    /// The In Library / Missing / All switch (not for an artist you have nothing of).
     var showsFilter = true
-    @State private var onlyMine = true
+    @State private var show = Show.library
+
+    private enum Show: String, CaseIterable { case library = "In Library", missing = "Missing", all = "All" }
 
     private struct Entry: Identifiable {
         let id: String
@@ -595,51 +597,74 @@ struct DiscographySection: View {
         let coverURL: URL?
     }
 
-    private static func normalized(_ title: String) -> String {
-        title.lowercased()
-            .replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
-            .folding(options: [.diacriticInsensitive], locale: nil)
-            .filter { $0.isLetter || $0.isNumber }
-    }
-
-    private var entries: [Entry] {
+    /// Every release once, with your copy when you have it.
+    private var allEntries: [Entry] {
+        let shown = PublicMusic.collapsedEditions(releases)
         var unmatched = libraryAlbums
         var result: [Entry] = []
-        for release in releases {
-            let match = unmatched.firstIndex { album in
-                album.musicBrainzReleaseGroupId == release.id
-                    || (!Self.normalized(album.name).isEmpty && Self.normalized(album.name) == Self.normalized(release.title))
-            }
+        var matchedKeys = Set<String>()
+        for release in shown {
+            let key = PublicMusic.editionKey(release.title)
+            let match = unmatched.firstIndex { $0.musicBrainzReleaseGroupId == release.id }
+                ?? unmatched.firstIndex { PublicMusic.editionKey($0.name) == key }
             let album = match.map { unmatched.remove(at: $0) }
-            if onlyMine && !libraryAlbums.isEmpty && album == nil { continue }
+            if album != nil { matchedKeys.insert(key) }
             result.append(Entry(id: release.id, title: album?.name ?? release.title,
                                 year: album?.productionYear ?? release.year, kind: release.kind,
                                 album: album, coverURL: release.coverURL))
         }
-        // Albums MusicBrainz doesn't list (or no MusicBrainz data at all).
-        for album in unmatched {
+        // Albums MusicBrainz doesn't list (or no MusicBrainz data at all). A second copy of one already shown
+        // (the deluxe next to the original) isn't listed again.
+        var seen = matchedKeys
+        for album in unmatched where seen.insert(PublicMusic.editionKey(album.name)).inserted {
             result.append(Entry(id: album.id, title: album.name, year: album.productionYear, kind: .album, album: album, coverURL: nil))
         }
         return result.sorted { ($0.year ?? 0) > ($1.year ?? 0) }
     }
 
+    private var effectiveShow: Show { showsFilter && !libraryAlbums.isEmpty && !releases.isEmpty ? show : .all }
+
+    private func filtered(_ all: [Entry]) -> [Entry] {
+        switch effectiveShow {
+        case .library: all.filter { $0.album != nil }
+        case .missing: all.filter { $0.album == nil }
+        case .all: all
+        }
+    }
+
     private static let groups: [(String, [PublicMusic.Release.Kind])] = [
-        ("Albums", [.album, .other]), ("Singles & EPs", [.single, .ep]), ("Live", [.live]), ("Compilations", [.compilation]),
+        ("Albums", [.album]), ("Singles & EPs", [.single, .ep]), ("Live", [.live]), ("Compilations", [.compilation]),
     ]
 
     var body: some View {
-        let all = entries
-        if !all.isEmpty {
+        let every = allEntries
+        let all = filtered(every)
+        if !every.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Spacing.l) {
                 SectionHeader(title: "Discography") {
-                    if !releases.isEmpty && showsFilter {
-                        Picker("Show", selection: $onlyMine) {
-                            Text("All").tag(false)
-                            Text("In Library").tag(true)
+                    if !releases.isEmpty && showsFilter && !libraryAlbums.isEmpty {
+                        Picker("Show", selection: $show) {
+                            ForEach(Show.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
                         .pickerStyle(.segmented)
                         .fixedSize()
                     }
+                }
+                if showsFilter && !libraryAlbums.isEmpty && !releases.isEmpty {
+                    let albums = every.filter { $0.kind == .album }
+                    let have = albums.filter { $0.album != nil }.count
+                    if !albums.isEmpty {
+                        Text(have == albums.count ? "You have all \(albums.count) albums" : "You have \(have) of \(albums.count) albums")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, Theme.Spacing.l)
+                    }
+                }
+                if all.isEmpty {
+                    Text(effectiveShow == .missing ? "Nothing missing: you have everything listed." : "None of these are in your library.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, Theme.Spacing.l)
                 }
                 ForEach(Self.groups, id: \.0) { group in
                     let items = all.filter { group.1.contains($0.kind) }

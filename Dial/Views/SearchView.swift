@@ -402,6 +402,10 @@ struct DiscoveryView: View {
     @State private var tab: DiscoveryTab = .forYou
     /// Albums by the artists you play most that you do not have (from their saved discographies).
     @State private var gaps: [PublicMusic.Pick] = []
+    /// Album, EP or single for each release, from the saved discographies (for a feed that doesn't say).
+    @State private var kinds: [String: PublicMusic.Release.Kind] = [:]
+    /// Releases shown on an earlier visit (no "New" dot); nil until loaded.
+    @State private var seen: Set<String>? = nil
 
     var body: some View {
         ScrollView {
@@ -425,14 +429,20 @@ struct DiscoveryView: View {
         .artistPreview($preview, app: app)
         .task { await load() }
         .task(id: feed.artists.count) { await loadGaps() }
+        .onAppear { if seen == nil { seen = DiscoverySeen.load() } }
+        // Everything on the page now counts as seen next time.
+        .onDisappear { DiscoverySeen.save((seen ?? []).union(releaseIds)) }
         .refreshable { await load(force: true) }
     }
 
     /// For each artist you play most, their albums (not EPs, singles or live records) that are not in your library, newest first.
     private func loadGaps() async {
         var found: [PublicMusic.Pick] = []
-        for artist in feed.artists.prefix(25) {
+        var known: [String: PublicMusic.Release.Kind] = [:]
+        for (index, artist) in feed.artists.enumerated() {
             guard let saved = await PublicMusic.savedDiscography(artistMBID: artist.mbid) else { continue }
+            for release in saved.releases { known[release.id] = release.kind }
+            guard index < 25 else { continue }
             let picks = saved.releases.filter { $0.kind == .album }.prefix(8).map {
                 PublicMusic.Pick(kind: .album, mbid: $0.id, title: $0.title, artist: artist.name, artistMbid: artist.mbid,
                                  year: $0.year, tags: [], releaseDate: $0.date)
@@ -440,6 +450,7 @@ struct DiscoveryView: View {
             found += picks.prefix(2)
         }
         gaps = Array(found.uniqued().prefix(18))
+        kinds = known
     }
 
     // MARK: For You
@@ -456,9 +467,7 @@ struct DiscoveryView: View {
         }
     }
 
-    private func daysSince(_ pick: PublicMusic.Pick) -> Int {
-        -(ReleaseDates.date(pick).map(ReleaseDates.days(from:)) ?? -400)
-    }
+    private var releaseIds: Set<String> { Set((feed.fresh + feed.upcoming).map(\.mbid)) }
 
     @ViewBuilder
     private var forYou: some View {
@@ -473,11 +482,10 @@ struct DiscoveryView: View {
                     ReleasesSkeleton()
                 }
             } else {
-                shelf("Coming Soon", feed.upcoming)
-                shelf("New This Week", feed.fresh.filter { daysSince($0) <= 7 })
-                shelf("Recent Releases", feed.fresh.filter { (8...40).contains(daysSince($0)) })
+                // The very first visit has nothing to compare with: nothing is marked new then.
+                NewReleasesList(upcoming: feed.upcoming, fresh: feed.fresh, hidden: Set(DiscoveryHighlights.picks(feed: feed).map(\.mbid)),
+                                owned: owned, seen: seen ?? releaseIds, kinds: kinds)
                 shelf("Complete Your Collection", gaps, limit: 18)
-                shelf("Earlier", feed.fresh.filter { daysSince($0) > 40 })
                 if feed.fresh.isEmpty && feed.upcoming.isEmpty && gaps.isEmpty {
                     ContentUnavailableView("Nothing new yet", systemImage: "sparkles",
                                            description: Text("When an artist you own puts something out, or announces a date, it shows up here."))

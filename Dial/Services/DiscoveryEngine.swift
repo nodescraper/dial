@@ -305,8 +305,9 @@ enum DiscoveryEngine {
         let now = Date()
         var fresh: [PublicMusic.Pick] = []
         for release in releases {
-            let item = PublicMusic.Pick(kind: .album, mbid: release.id, title: release.title, artist: artist.name, artistMbid: artist.mbid,
+            var item = PublicMusic.Pick(kind: .album, mbid: release.id, title: release.title, artist: artist.name, artistMbid: artist.mbid,
                                         year: release.year, tags: [], releaseDate: release.date)
+            item.releaseKind = release.kind
             guard owned.album(item) == nil, let age = ageInDays(release, now: now), age >= 0 else { continue }
             switch release.kind {
             case .album, .ep: if age <= 150 { fresh.append(item) }
@@ -325,8 +326,9 @@ enum DiscoveryEngine {
         for release in releases {
             guard release.kind == .album || release.kind == .ep || release.kind == .single,
                   let date = release.date, date.count >= 10, let age = ageInDays(release, now: now), age < 0, age >= -200 else { continue }
-            let item = PublicMusic.Pick(kind: .album, mbid: release.id, title: release.title, artist: artist.name, artistMbid: artist.mbid,
+            var item = PublicMusic.Pick(kind: .album, mbid: release.id, title: release.title, artist: artist.name, artistMbid: artist.mbid,
                                         year: release.year, tags: [], releaseDate: date)
+            item.releaseKind = release.kind
             if owned.album(item) == nil { result.append(item) }
         }
         return result

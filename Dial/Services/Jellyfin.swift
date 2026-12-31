@@ -482,6 +482,21 @@ struct JellyfinClient: Sendable {
         return try JSONDecoder().decode(ServerInfo.self, from: data)
     }
 
+    /// A user the server shows on its sign-in screen.
+    struct PublicUser: Decodable, Sendable, Identifiable {
+        let id: String
+        let name: String
+        let hasPassword: Bool
+        enum CodingKeys: String, CodingKey { case id = "Id", name = "Name", hasPassword = "HasPassword" }
+    }
+
+    /// The server's users, to pick from instead of typing a name. Empty when the server hides them.
+    static func publicUsers(_ server: URL) async -> [PublicUser] {
+        guard let (data, response) = try? await URLSession.shared.data(for: anonymous(server.appending(path: "Users/Public"))),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        return (try? JSONDecoder().decode([PublicUser].self, from: data)) ?? []
+    }
+
     /// Whether the server lets you sign in with a code (Dashboard → General → Quick Connect).
     static func quickConnectEnabled(_ server: URL) async -> Bool {
         guard let (data, response) = try? await URLSession.shared.data(for: anonymous(server.appending(path: "QuickConnect/Enabled"))),

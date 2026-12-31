@@ -14,6 +14,8 @@ public class Pick
     [JsonPropertyName("tags")] public List<string> Tags { get; set; } = new();
     [JsonPropertyName("image")] public string? Image { get; set; }
     [JsonPropertyName("releaseDate")] public string? ReleaseDate { get; set; }
+    /// "album", "ep" or "single", for the app's filters.
+    [JsonPropertyName("releaseKind")] public string? ReleaseKind { get; set; }
 }
 
 public class ArtistRef

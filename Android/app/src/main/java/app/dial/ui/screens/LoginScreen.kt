@@ -65,8 +65,18 @@ fun LoginScreen() {
     var quickCode by remember { mutableStateOf<String?>(null) }
     var quickJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var discovered by remember { mutableStateOf<List<ServerDiscovery.Found>>(emptyList()) }
+    /** The server's users (name, has a password), to pick from instead of typing a name. */
+    var users by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
 
     androidx.compose.runtime.LaunchedEffect(Unit) { discovered = ServerDiscovery.find() }
+
+    fun signIn() {
+        busy = true; error = null
+        scope.launch {
+            runCatching { app.session.signIn(server, username, password) }.onFailure { error = it.message ?: "Couldn\u2019t sign in." }
+            busy = false
+        }
+    }
 
     fun connect(address: String) {
         busy = true; error = null
@@ -77,6 +87,7 @@ fun LoginScreen() {
             } else {
                 server = JellyfinClient.normalize(address); serverName = name
                 quickConnectAvailable = JellyfinClient.quickConnectEnabled(address)
+                users = JellyfinClient.publicUsers(address)
                 step = 1
             }
             busy = false
@@ -160,6 +171,17 @@ fun LoginScreen() {
                         Text("Or use your account",
                             style = MaterialTheme.typography.labelLarge, color = Color.White.copy(alpha = 0.7f))
                     }
+                    if (users.isNotEmpty()) {
+                        Text("Who\u2019s listening?", style = MaterialTheme.typography.labelLarge, color = Color.White.copy(alpha = 0.7f))
+                        users.forEach { (name, hasPassword) ->
+                            FilledTonalButton(onClick = {
+                                username = name; password = ""
+                                if (!hasPassword) signIn()
+                            }, enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                                Text(if (username == name) "$name  \u2713" else name)
+                            }
+                        }
+                    }
                     OutlinedTextField(username, { username = it }, label = { Text("Username") }, singleLine = true,
                         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
@@ -168,13 +190,7 @@ fun LoginScreen() {
                         shape = RoundedCornerShape(12.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done))
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
-                    FilledTonalButton(onClick = {
-                        busy = true; error = null
-                        scope.launch {
-                            runCatching { app.session.signIn(server, username, password) }.onFailure { error = it.message ?: "Couldn\u2019t sign in." }
-                            busy = false
-                        }
-                    }, enabled = !busy && username.isNotBlank(), shape = RoundedCornerShape(12.dp),
+                    FilledTonalButton(onClick = { signIn() }, enabled = !busy && username.isNotBlank(), shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().height(52.dp)) { Text(if (busy) "Signing in\u2026" else "Sign In") }
                 }
             }

@@ -483,6 +483,8 @@ struct LoginView: View {
     @State private var server = ""
     @State private var serverName: String? = nil
     @State private var quickConnectAvailable = false
+    /// The server's users, to pick from instead of typing a name.
+    @State private var users: [JellyfinClient.PublicUser] = []
     @State private var username = ""
     @State private var password = ""
     @State private var busy = false
@@ -594,6 +596,8 @@ struct LoginView: View {
         VStack(spacing: Theme.Spacing.l) {
             if quickConnectAvailable { quickConnectCard }
 
+            if !users.isEmpty { userPicker }
+
             VStack(alignment: .leading, spacing: Theme.Spacing.s) {
                 if quickConnectAvailable {
                     Text("Or use your account")
@@ -619,6 +623,35 @@ struct LoginView: View {
             PrimaryButton(title: "Sign In", busy: busy && quickCode == nil) { Task { await signIn() } }
                 .disabled(!canSignIn)
                 .opacity(canSignIn ? 1 : 0.5)
+        }
+    }
+
+    /// The server's users: tap yours, then type your password (or you're in, if you have none).
+    private var userPicker: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+            Text("Who's listening?")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(users) { user in
+                Button {
+                    username = user.name
+                    password = ""
+                    if user.hasPassword { focus = .password } else { Task { await signIn() } }
+                } label: {
+                    HStack {
+                        Label(user.name, systemImage: "person.crop.circle")
+                        Spacer()
+                        if username == user.name { Image(systemName: "checkmark") }
+                    }
+                    .font(.headline)
+                    .padding(.horizontal, Theme.Spacing.l)
+                    .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget)
+                    .background(Color.white.opacity(username == user.name ? 0.16 : 0.08),
+                                in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
         }
     }
 
@@ -693,6 +726,7 @@ struct LoginView: View {
             let info = try await JellyfinClient.serverInfo(url)
             serverName = info.serverName
             quickConnectAvailable = await JellyfinClient.quickConnectEnabled(url)
+            users = await JellyfinClient.publicUsers(url)
             server = url.absoluteString
             step = .account
         } catch {

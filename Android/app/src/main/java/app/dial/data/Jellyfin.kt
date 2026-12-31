@@ -155,6 +155,21 @@ class JellyfinClient(val server: String, val token: String, val userId: String) 
             }.getOrNull()
         }
 
+        /** The users the server shows on its sign-in screen: name, and whether they have a password. */
+        suspend fun publicUsers(server: String): List<Pair<String, Boolean>> = withContext(Dispatchers.IO) {
+            runCatching {
+                val request = Request.Builder().url("${normalize(server)}/Users/Public").header("Authorization", authHeader(null)).build()
+                http.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use emptyList()
+                    (JellyfinJson.parseToJsonElement(response.body!!.string()) as kotlinx.serialization.json.JsonArray).mapNotNull { user ->
+                        val o = user.jsonObject
+                        val name = o["Name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                        name to (o["HasPassword"]?.jsonPrimitive?.contentOrNull != "false")
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
         /** Whether the server offers Quick Connect (Dashboard, General). */
         suspend fun quickConnectEnabled(server: String): Boolean = withContext(Dispatchers.IO) {
             runCatching {

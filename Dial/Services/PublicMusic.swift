@@ -34,12 +34,12 @@ enum PublicMusic {
     /// A saved discography whatever its age, and how old it is (nil if this artist has never been looked up).
     static func savedDiscography(artistMBID: String) async -> (releases: [Release], age: TimeInterval)? {
         guard let stamped = await Snapshots.load(Stamped<[Release]>.self, "mb-discography-v2-\(artistMBID)") else { return nil }
-        return (stamped.value, Date().timeIntervalSince(stamped.saved))
+        return (cleaned(stamped.value), Date().timeIntervalSince(stamped.saved))
     }
 
     static func discography(artistMBID: String, maxAge: TimeInterval = 7 * 24 * 3600) async -> [Release] {
         let key = "mb-discography-v2-\(artistMBID)"
-        if let cached = await cachedValue([Release].self, key, maxAge: maxAge) { return cached }
+        if let cached = await cachedValue([Release].self, key, maxAge: maxAge) { return cleaned(cached) }
         // If MusicBrainz cannot be reached, the old copy is better than nothing.
         let old = await Snapshots.load(Stamped<[Release]>.self, key)?.value
         var releases: [Release] = []
@@ -52,9 +52,67 @@ enum PublicMusic {
             offset += 100
             if offset >= page.count { break }
         }
-        let sorted = releases.sorted { ($0.year ?? 0) > ($1.year ?? 0) }
+        let sorted = collapsedEditions(releases).sorted { ($0.year ?? 0) > ($1.year ?? 0) }
         if !sorted.isEmpty { save(sorted, key) }
-        return sorted.isEmpty ? (old ?? []) : sorted
+        return sorted.isEmpty ? cleaned(old ?? []) : sorted
+    }
+
+    /// Discographies saved before the clean-up: untyped releases and remix records left out, editions merged.
+    private static func cleaned(_ releases: [Release]) -> [Release] {
+        collapsedEditions(releases.filter { release in
+            let title = release.title.lowercased()
+            return release.kind != .other && !title.contains("remixes") && !title.contains("remixed")
+        })
+    }
+
+    /// A title with its edition removed, for telling that two releases are the same record:
+    /// "Album (Deluxe Edition)", "Album [Remastered 2011]" and "Album - Expanded Edition" all become "album".
+    static func editionKey(_ title: String) -> String {
+        var text = title.lowercased()
+        for pair in [("(", ")"), ("[", "]")] {
+            while let open = text.range(of: pair.0), let close = text.range(of: pair.1, range: open.upperBound..<text.endIndex) {
+                text.removeSubrange(open.lowerBound..<close.upperBound)
+            }
+        }
+        let editionWords = ["deluxe", "edition", "remaster", "expanded", "anniversary", "bonus", "version", "reissue", "special", "collector"]
+        for separator in [" - ", " – ", ": "] {
+            if let range = text.range(of: separator, options: .backwards),
+               editionWords.contains(where: { text[range.upperBound...].contains($0) }) {
+                text = String(text[..<range.lowerBound])
+            }
+        }
+        let key = text.folding(options: [.diacriticInsensitive], locale: nil).filter { $0.isLetter || $0.isNumber }
+        return key.isEmpty ? title.lowercased() : key
+    }
+
+    /// One entry per record: editions of the same album (deluxe, remastered, expanded) become one, the earliest, and a
+    /// single or EP named like an album is left out. Live records and compilations are kept apart from studio ones.
+    static func collapsedEditions(_ releases: [Release]) -> [Release] {
+        func family(_ kind: Release.Kind) -> String {
+            switch kind {
+            case .live: "live"
+            case .compilation: "compilation"
+            default: "studio"
+            }
+        }
+        func rank(_ kind: Release.Kind) -> Int {
+            switch kind {
+            case .album: 0
+            case .ep: 1
+            case .single: 2
+            default: 3
+            }
+        }
+        var best: [String: Release] = [:]
+        var order: [String] = []
+        for release in releases {
+            let key = family(release.kind) + "|" + editionKey(release.title)
+            guard let current = best[key] else { best[key] = release; order.append(key); continue }
+            let better = rank(release.kind) < rank(current.kind)
+                || (rank(release.kind) == rank(current.kind) && (release.year ?? 9999) < (current.year ?? 9999))
+            if better { best[key] = release }
+        }
+        return order.compactMap { best[$0] }
     }
 
     private struct ReleaseGroupPage: Decodable {
@@ -81,8 +139,9 @@ enum PublicMusic {
 
         var release: Release? {
             let secondary = Set((secondaryTypes ?? []).map { $0.lowercased() })
-            // Leave out things that clutter a discography: interviews, DJ mixes, mixtapes of others, etc.
-            if !secondary.isDisjoint(with: ["interview", "audiobook", "spokenword", "dj-mix", "demo"]) { return nil }
+            // Leave out things that clutter a discography: interviews, DJ mixes, remixes, soundtracks, mixtapes, etc.
+            if !secondary.isDisjoint(with: ["interview", "audiobook", "spokenword", "dj-mix", "demo", "remix", "soundtrack",
+                                            "mixtape/street", "audio drama", "field recording"]) { return nil }
             let kind: Release.Kind
             if secondary.contains("compilation") { kind = .compilation }
             else if secondary.contains("live") { kind = .live }
@@ -91,7 +150,8 @@ enum PublicMusic {
                 case "album": kind = .album
                 case "ep": kind = .ep
                 case "single": kind = .single
-                default: kind = .other
+                // Broadcasts, "other" and releases nobody has typed yet.
+                default: return nil
                 }
             }
             let year = firstReleaseDate.flatMap { Int($0.prefix(4)) }
@@ -342,6 +402,8 @@ enum PublicMusic {
         var coverFile: URL? = nil
         /// The Deezer or iTunes id, for results found there (they have no MusicBrainz id until one is looked up by name).
         var sourceId: String? = nil
+        /// Album, EP or single, for Discovery's new releases.
+        var releaseKind: Release.Kind? = nil
         var id: String { "\(kind.rawValue)-\(mbid)-\(sourceId ?? "")" }
         var cover: URL? { kind == .album ? release.coverURL : nil }
         /// Found on Deezer or iTunes, it has no MusicBrainz id: its page opens by that source's id instead.

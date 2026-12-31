@@ -397,6 +397,18 @@ extension ReleaseDates {
 enum DiscoveryHighlights {
     @MainActor
     static func make(feed: DiscoveryFeed, owned: OwnershipIndex) -> [Highlight] {
+        picks(feed: feed).map { pick in
+            let date = ReleaseDates.date(pick)!
+            let owner = owned.artist(of: pick)
+            return Highlight(kind: .newRelease, label: ReleaseDates.relative(date), title: pick.title,
+                             subtitle: pick.artist ?? "", detail: "", coverURL: pick.cover, artistId: owner?.id,
+                             action: .publicAlbum(pick.release, artist: pick.artist ?? "", artistId: owner?.id))
+        }
+    }
+
+    /// The releases the big cards show.
+    @MainActor
+    static func picks(feed: DiscoveryFeed) -> [PublicMusic.Pick] {
         let rank = Dictionary(feed.artists.enumerated().map { ($1.mbid, $0) }, uniquingKeysWith: { a, _ in a })
         var scored: [(pick: PublicMusic.Pick, days: Int, score: Double)] = []
         for pick in feed.fresh + feed.upcoming {
@@ -420,18 +432,151 @@ enum DiscoveryHighlights {
             scored.append((pick, days, base + bonus))
         }
         var seenArtists = Set<String>()
-        var result: [Highlight] = []
+        var result: [PublicMusic.Pick] = []
         for entry in scored.sorted(by: { $0.score > $1.score }) {
             let artist = entry.pick.artistMbid ?? entry.pick.artist ?? entry.pick.mbid
             guard seenArtists.insert(artist).inserted else { continue }
-            let date = ReleaseDates.date(entry.pick)!
-            let owner = owned.artist(of: entry.pick)
-            result.append(Highlight(kind: .newRelease, label: ReleaseDates.relative(date), title: entry.pick.title,
-                                    subtitle: entry.pick.artist ?? "", detail: "", coverURL: entry.pick.cover, artistId: owner?.id,
-                                    action: .publicAlbum(entry.pick.release, artist: entry.pick.artist ?? "", artistId: owner?.id)))
+            result.append(entry.pick)
             if result.count == 5 { break }
         }
         return result
+    }
+}
+
+// MARK: - New releases
+
+/// Which releases Discovery has already shown you, so the ones that appeared since your last visit get a dot.
+enum DiscoverySeen {
+    private static let key = "dial.discovery.seen"
+
+    /// nil the very first time (nothing is new then: everything would be).
+    static func load() -> Set<String>? {
+        UserDefaults.standard.stringArray(forKey: key).map(Set.init)
+    }
+
+    static func save(_ ids: Set<String>) {
+        UserDefaults.standard.set(Array(ids.suffix(800)), forKey: key)
+    }
+}
+
+/// The new releases of your artists as one list, by week: what's coming, this week, last week and the past month.
+struct NewReleasesList: View {
+    private enum Filter: String, CaseIterable { case all = "All", albums = "Albums", short = "EPs & Singles" }
+
+    let upcoming: [PublicMusic.Pick]
+    let fresh: [PublicMusic.Pick]
+    /// Already on the big cards above, so not listed twice.
+    let hidden: Set<String>
+    let owned: OwnershipIndex
+    /// Shown before; the rest get the "New" dot.
+    let seen: Set<String>
+    /// The type of releases the feed doesn't label, from saved discographies.
+    var kinds: [String: PublicMusic.Release.Kind] = [:]
+    @State private var filter = Filter.all
+
+    private func kind(_ pick: PublicMusic.Pick) -> PublicMusic.Release.Kind? { pick.releaseKind ?? kinds[pick.mbid] }
+    @State private var expanded: Set<String> = []
+    @Environment(AppModel.self) private var app
+
+    private func keep(_ pick: PublicMusic.Pick) -> Bool {
+        guard !hidden.contains(pick.mbid) else { return false }
+        switch filter {
+        case .all: return true
+        case .albums: return kind(pick) == .album
+        case .short: return kind(pick) == .ep || kind(pick) == .single
+        }
+    }
+
+    private func daysAgo(_ pick: PublicMusic.Pick) -> Int {
+        ReleaseDates.date(pick).map { -ReleaseDates.days(from: $0) } ?? -1
+    }
+
+    private var sections: [(String, [PublicMusic.Pick])] {
+        let out = fresh.uniqued().filter(keep)
+        return [
+            ("Coming Soon", upcoming.uniqued().filter(keep)),
+            ("This Week", out.filter { (0...7).contains(daysAgo($0)) }),
+            ("Last Week", out.filter { (8...14).contains(daysAgo($0)) }),
+            ("Past Month", out.filter { (15...40).contains(daysAgo($0)) }),
+        ].filter { !$0.1.isEmpty }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.l) {
+            Text("New Releases").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Picker("Show", selection: $filter) {
+                ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            let all = sections
+            if all.isEmpty {
+                Text(filter == .all ? "Nothing new from your artists right now." : "Nothing of this kind right now.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(all, id: \.0) { section in
+                VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                    let newCount = section.1.filter { !seen.contains($0.mbid) }.count
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(section.0).font(.headline).foregroundStyle(.secondary)
+                        if newCount > 0 { Text("\(newCount) new").font(.caption.weight(.bold)).foregroundStyle(Color.dial) }
+                    }
+                    let open = expanded.contains(section.0)
+                    ForEach(section.1.prefix(open ? section.1.count : 6)) { pick in row(pick) }
+                    if !open && section.1.count > 6 {
+                        Button("Show all \(section.1.count)") { expanded.insert(section.0) }
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(Color.dial).buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Spacing.l)
+    }
+
+    private func kindLabel(_ pick: PublicMusic.Pick) -> String? {
+        switch kind(pick) {
+        case .album: "Album"
+        case .ep: "EP"
+        case .single: "Single"
+        default: nil
+        }
+    }
+
+    private func row(_ pick: PublicMusic.Pick) -> some View {
+        let date = ReleaseDates.date(pick)
+        let upcoming = date.map { ReleaseDates.days(from: $0) > 0 } ?? false
+        let isNew = !seen.contains(pick.mbid)
+        let when = date.map { upcoming ? ReleaseDates.relative($0) : ReleaseDates.chip($0) }
+        let detail = [kindLabel(pick), when].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: Theme.Spacing.m) {
+            NavigationLink(value: Route.publicAlbum(pick.release, artist: pick.artist ?? "", artistId: owned.artist(of: pick)?.id)) {
+                HStack(spacing: Theme.Spacing.m) {
+                    RemoteImage(url: pick.cover) { ArtworkPlaceholder(symbol: "music.note") }
+                        .artworkFrame(size: Theme.Size.rowArtwork)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            if isNew { Circle().fill(Color.dial).frame(width: 8, height: 8).accessibilityLabel("New") }
+                            Text(pick.title).lineLimit(1)
+                        }
+                        Text(pick.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        if !detail.isEmpty {
+                            Text(detail).font(.caption).foregroundStyle(upcoming ? Color.dial : .secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if upcoming {
+                Button { Task { await app.follows.toggleBell(pick) } } label: {
+                    Image(systemName: app.follows.isBelled(pick.mbid) ? "bell.fill" : "bell")
+                        .foregroundStyle(app.follows.isBelled(pick.mbid) ? Color.dial : Color.primary).padding(8)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(app.follows.isBelled(pick.mbid) ? "Stop telling me when \(pick.title) is out" : "Tell me when \(pick.title) is out")
+            }
+        }
+        .contextMenu { ReleaseMenu(pick: pick) }
     }
 }
 

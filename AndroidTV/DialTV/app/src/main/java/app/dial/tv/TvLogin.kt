@@ -46,6 +46,13 @@ fun TvLogin() {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    /** The server's users (name, has a password), to pick from instead of typing a name. */
+    var users by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
+
+    fun signIn() {
+        busy = true; error = null
+        scope.launch { runCatching { app.session.signIn(server, username, password) }.onFailure { error = it.message ?: "Couldn’t sign in." }; busy = false }
+    }
 
     LaunchedEffect(Unit) { found = ServerDiscovery.find() }
 
@@ -72,6 +79,7 @@ fun TvLogin() {
             else {
                 server = JellyfinClient.normalize(address); serverName = name
                 quickAvailable = JellyfinClient.quickConnectEnabled(address)
+                users = JellyfinClient.publicUsers(address)
                 step = 1
                 if (quickAvailable) startQuick() else showPassword = true
             }
@@ -98,14 +106,20 @@ fun TvLogin() {
                     Text("Waiting for approval…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else TvButton("Get a code") { startQuick() }
             }
+            if (users.isNotEmpty()) {
+                Text("Who’s listening?", style = MaterialTheme.typography.titleLarge)
+                users.forEach { (name, hasPassword) ->
+                    TvButton(if (username == name) "$name  ✓" else name, primary = false) {
+                        username = name; password = ""
+                        if (hasPassword) showPassword = true else if (!busy) signIn()
+                    }
+                }
+            }
             TvButton(if (showPassword) "Hide password sign-in" else "Use username and password", primary = false) { showPassword = !showPassword }
             if (showPassword) {
                 OutlinedTextField(username, { username = it }, singleLine = true, label = { Text("Username") }, modifier = Modifier.width(420.dp))
                 OutlinedTextField(password, { password = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.width(420.dp))
-                TvButton(if (busy) "Signing in…" else "Sign in") {
-                    busy = true; error = null
-                    scope.launch { runCatching { app.session.signIn(server, username, password) }.onFailure { error = it.message ?: "Couldn’t sign in." }; busy = false }
-                }
+                TvButton(if (busy) "Signing in…" else "Sign in") { if (!busy) signIn() }
             }
             TvButton("Change server", primary = false) { job?.cancel(); code = null; step = 0 }
         }
