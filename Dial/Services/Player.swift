@@ -252,7 +252,9 @@ final class Player {
                         let wasPlaying = self.isPlaying
                         self.isPlaying = status != .paused
                         // Paused by you: nothing is loading any more (a jump waiting for the copy pauses on purpose).
-                        if status == .paused, self.copySeek == nil { self.isLoadingAudio = false }
+                        // This arrives a moment late: the old song being stopped must not end the loading of the one just
+                        // started, so the player has to be stopped right now too.
+                        if status == .paused, self.copySeek == nil, self.avPlayer.rate == 0 { self.isLoadingAudio = false }
                         let wasBuffering = self.isBuffering
                         self.isBuffering = status == .waitingToPlayAtSpecifiedRate
                         self.updateNowPlaying()
@@ -272,16 +274,18 @@ final class Player {
             // Hold the clock on the new position until the audio there is playing.
             guard isPlaying, copySeek == nil, seconds > loadingTarget + 0.25 else { return }
             isLoadingAudio = false
+            currentTime = seconds
+            updateNowPlaying() // the audio moves now, so the system's clock may too
         }
         currentTime = seconds
         // The lock screen counts on its own from the last position it was told. If the song jumped (a stream opened again after a
         // pause, a seek that finished late), it would show the old place: tell it again when the two drift apart.
         if !isLive, let anchor = nowPlayingAnchor {
-            let expected = anchor.time + (isPlaying ? Date().timeIntervalSince(anchor.wall) : 0)
+            let expected = anchor.time + (isClockRunning ? Date().timeIntervalSince(anchor.wall) : 0)
             if abs(expected - seconds) > 1.5 { updateNowPlaying() }
         }
-        // Copy the song once it plays, so the copy doesn't slow down its start.
-        if isPlaying, currentTime > 1, let track = current, songCopy?.id != track.id { startCopy(of: track) }
+        // Copy the song once it has played a while, so the copy doesn't slow down its start (a jump before that starts it at once).
+        if isPlaying, currentTime > 10, let track = current, songCopy?.id != track.id { startCopy(of: track) }
         if Date().timeIntervalSince(lastSave) > 15 {
             lastSave = Date()
             saveSession()
@@ -336,6 +340,7 @@ final class Player {
         attachEqualizer(to: made.item)
         if crossfade {
             standby.removeAllItems()
+            setWaiting(standby, for: made.playMethod)
             standby.insert(made.item, after: nil)
             fades[1 - activeSlot] = 0
             applyVolume()
@@ -411,8 +416,11 @@ final class Player {
         index = next.index
         guard let track = current else { return }
         playMethod = next.playMethod
+        setWaiting(avPlayer, for: playMethod)
         usingFallback = false
         currentTime = 0
+        isLoadingAudio = false
+        if needsLoading(next.item) { startLoading(at: 0) }
         duration = track.duration ?? 0
         nearEndSent = false
         levels[activeSlot] = level(for: track)
@@ -539,6 +547,8 @@ final class Player {
         let start = tracks.firstIndex { $0.listId == picked } ?? 0
         guard !tracks.isEmpty else { return }
         pending = nil
+        playGeneration += 1
+        radioLoading = false
         source = fromDJ ? nil : (named ?? pendingSource)
         pendingSource = nil
         playStartedAt = .now
@@ -680,16 +690,41 @@ final class Player {
     /// A single song tapped outside an album: it plays first, then the songs AudioMuse finds closest to it,
     /// in a random order that still tends to put the closest first. Radio keeps it going.
     func playLike(_ track: BaseItem, source named: String? = nil) {
-        guard let client else { play([track], radio: true, source: named); return }
-        let placeholder = PendingPlayback(title: track.name, subtitle: track.artistLine, artwork: .item(track.imageItemId))
-        prepare(placeholder)
+        // Offline it starts at once, and the radio goes on with your downloads.
+        guard let client, !isOffline() else { play([track], radio: true, source: named); return }
+        // Another device gets the whole list at once, so there the similar songs are looked up first.
+        if isRemote {
+            let placeholder = PendingPlayback(title: track.name, subtitle: track.artistLine, artwork: .item(track.imageItemId))
+            prepare(placeholder)
+            Task {
+                let closest = ((try? await client.instantMix(for: track.id, limit: 40)) ?? []).filter { $0.id != track.id }
+                guard pending == placeholder else { return } // something else was started meanwhile
+                pendingSource = named // the list's name, not the song's own title (set by prepare)
+                play([track] + Self.closestFirstShuffled(closest), radio: true, source: named)
+            }
+            return
+        }
+        // Here the song starts right away; the similar ones join the queue when the server has found them (it can take seconds).
+        pendingSource = nil
+        play([track], radio: true, source: named)
+        let started = playGeneration
+        radioLoading = true // the radio waits for these instead of asking for its own
         Task {
-            let closest = ((try? await client.instantMix(for: track.id, limit: 40)) ?? []).filter { $0.id != track.id }
-            guard pending == placeholder else { return } // something else was started meanwhile
-            pendingSource = named // the list's name, not the song's own title (set by prepare)
-            play([track] + Self.closestFirstShuffled(closest), radio: true, source: named)
+            let closest = ((try? await client.instantMix(for: track.id, limit: 40)) ?? [])
+            guard started == playGeneration else { return } // something else was started meanwhile
+            radioLoading = false
+            guard radioOn, !isRemote else { return }
+            let queued = Set(queue.map(\.id))
+            let batch = Self.closestFirstShuffled(closest.filter { !queued.contains($0.id) && !isHidden($0.id) })
+            radioTrackIds.formUnion(batch.map(\.id))
+            queue.append(contentsOf: batch)
+            unshuffledQueue?.append(contentsOf: batch)
+            if batch.isEmpty { await extendRadioIfNeeded() }
         }
     }
+
+    /// Counts up each time something new is played, so late answers for the previous thing are dropped.
+    @ObservationIgnored private var playGeneration = 0
 
     /// A random order that tends to keep the closest songs first: each song gets a random key that grows with its rank.
     private static func closestFirstShuffled(_ songs: [BaseItem]) -> [BaseItem] {
@@ -922,10 +957,10 @@ final class Player {
     private func watchForStall() {
         stallWatch?.cancel()
         guard !isLive, !isYouTube else { return }
-        let before = avPlayer.currentTime().seconds
+        let before = avPlayer.currentTime().seconds, watched = playingItem
         stallWatch = Task { [weak self] in
             try? await Task.sleep(for: .seconds(5))
-            guard let self, !Task.isCancelled, self.isPlaying, !self.isRemote, !self.isLive, !self.isLoadingAudio,
+            guard let self, !Task.isCancelled, self.isPlaying, !self.isRemote, !self.isLive, self.copySeek == nil, self.playingItem === watched,
                   Date().timeIntervalSince(self.lastStallReopen) > 20 else { return }
             if abs(self.avPlayer.currentTime().seconds - before) < 0.3 { self.reopenCurrent(at: before) }
         }
@@ -963,8 +998,10 @@ final class Player {
             reopenCurrent(at: currentTime)
             return
         }
+        let opening = isLoadingAudio // a song that is only just being opened is slow, not stuck
+        if !isLive, let item = avPlayer.currentItem, needsLoading(item) { startLoading(at: currentTime) }
         avPlayer.play()
-        if wasPausedAt != nil { watchForStall() }
+        if wasPausedAt != nil, !opening { watchForStall() }
         // A song restored from last time was never reported to the server, so your other devices couldn't see it
         // playing: tell the server now.
         if reportingItemId == nil, !isLive, let track = current {
@@ -1051,6 +1088,11 @@ final class Player {
         avPlayer.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
         if isPlaying { startLoading(at: seconds) } else { currentTime = seconds }
         updateNowPlaying()
+    }
+
+    /// Nothing of the song has arrived yet, so pressing play is followed by silence.
+    private func needsLoading(_ item: AVPlayerItem) -> Bool {
+        item.status != .readyToPlay || (item.isPlaybackBufferEmpty && !item.isPlaybackLikelyToKeepUp)
     }
 
     private func startLoading(at seconds: TimeInterval) {
@@ -1335,7 +1377,15 @@ final class Player {
         return [AVURLAssetPreferPreciseDurationAndTimingKey: true]
     }
 
+    /// Songs start at once, except ones the server converts while sending: those run dry in the first moment, and a player
+    /// that doesn't wait then gives up (rate 0) and never starts.
+    private func setWaiting(_ player: AVPlayer, for playMethod: String) {
+        player.automaticallyWaitsToMinimizeStalling = playMethod == "Transcode"
+    }
+
     private func clearPlayers() {
+        for player in players { player.automaticallyWaitsToMinimizeStalling = false }
+        isLoadingAudio = false // set again when the next song starts
         crossfadeTask?.cancel()
         crossfadeTask = nil
         prepared = nil
@@ -1402,9 +1452,17 @@ final class Player {
         abortCrossfade()
         clearPlayers()
 
+        // The copy of the previous song must not take the connection from this one.
+        if let copy = songCopy, copy.id != track.id {
+            copy.task.cancel()
+            songCopy = nil
+            copySeek = nil
+        }
+
         guard let made = makeItem(for: track, fallback: fallback) else { return }
         let item = made.item
         playMethod = made.playMethod
+        setWaiting(avPlayer, for: playMethod)
         usingFallback = fallback
         levels[activeSlot] = level(for: track)
         applyVolume()
@@ -1414,6 +1472,7 @@ final class Player {
             if !self.usingFallback, self.downloads?.localURL(for: track.id) == nil {
                 self.loadCurrent(fallback: true)
             } else {
+                self.isLoadingAudio = false
                 self.errorMessage = "Couldn't play “\(track.name)”. Check that your server is reachable."
             }
         }
@@ -1548,6 +1607,11 @@ final class Player {
         guard radioOn, !radioLoading, let client, let now = current else { return }
         let remaining = queue.count - index - 1
         guard force || remaining < 3 else { return }
+        // Without the server there is nobody to ask for similar songs: keep going with what is downloaded.
+        if isOffline() {
+            extendRadioFromDownloads(after: now)
+            return
+        }
 
         radioLoading = true
         defer { radioLoading = false }
@@ -1582,8 +1646,31 @@ final class Player {
             unshuffledQueue?.append(contentsOf: batch)
             if isRemote { remote?.enqueue(batch, next: false) }
         } catch {
+            // The connection may have just dropped, before Dial noticed: downloads keep the music going.
+            guard radioOn, !extendRadioFromDownloads(after: now) else { return }
             errorMessage = "Radio couldn't load more songs: \(error.localizedDescription)"
         }
+    }
+
+    /// Adds downloaded songs to the radio: the same artist or genre first, then the rest, shuffled. Songs already in the queue
+    /// come back only when every download has been used. False when there is nothing to add.
+    @discardableResult
+    private func extendRadioFromDownloads(after now: BaseItem) -> Bool {
+        guard !isRemote, let downloads else { return false }
+        let playable = downloads.downloadedSongs.filter { $0.id != now.id && !isHidden($0.id) }
+        let queued = Set(queue.map(\.id))
+        let unused = playable.filter { !queued.contains($0.id) }
+        let genres = Set((now.genres ?? []).map { $0.lowercased() })
+        func isAlike(_ song: BaseItem) -> Bool {
+            song.albumArtistLine == now.albumArtistLine || (song.genres ?? []).contains { genres.contains($0.lowercased()) }
+        }
+        let pool = (unused.isEmpty ? playable : unused).shuffled()
+        let batch = Array((pool.filter(isAlike) + pool.filter { !isAlike($0) }).prefix(10))
+        guard !batch.isEmpty else { return false }
+        radioTrackIds.formUnion(batch.map(\.id))
+        queue.append(contentsOf: batch)
+        unshuffledQueue?.append(contentsOf: batch)
+        return true
     }
 
     // MARK: Playback reporting
@@ -1670,6 +1757,9 @@ final class Player {
     /// The position the lock screen was last told, and when.
     @ObservationIgnored private var nowPlayingAnchor: (time: TimeInterval, wall: Date)?
 
+    /// Playing, and the audio is really moving: while a song loads or buffers, the system's clock has to stand still.
+    private var isClockRunning: Bool { isPlaying && (isRemote || !(isLoadingAudio || isBuffering)) }
+
     private func updateNowPlaying() {
         let center = MPNowPlayingInfoCenter.default()
         guard hasContent else {
@@ -1682,7 +1772,7 @@ final class Player {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: nowTitle,
             MPMediaItemPropertyArtist: nowSubtitle,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isClockRunning ? 1.0 : 0.0,
         ]
         if isLive {
             info[MPNowPlayingInfoPropertyIsLiveStream] = true
